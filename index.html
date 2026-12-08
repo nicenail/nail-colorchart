@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="google" content="notranslate">
 <meta http-equiv="Content-Language" content="ja">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' https://api.anthropic.com https://fonts.googleapis.com https://fonts.gstatic.com https://xsccgzmaoxgaauiwqobt.supabase.co; connect-src *; img-src * data: blob:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://xsccgzmaoxgaauiwqobt.supabase.co; connect-src 'self' https://xsccgzmaoxgaauiwqobt.supabase.co; object-src 'none'; base-uri 'self'; form-action 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="google" content="notranslate">
 <title>NICENAIL カラー管理</title>
@@ -499,9 +499,10 @@ body { font-family: 'Noto Sans JP', sans-serif; background: var(--bg); color: va
       <button class="pw-tab" id="pw-tab-admin" onclick="pwSwitchTab('admin')">管理</button>
     </div>
     <div id="pw-admin-section" style="display:none">
-      <input class="pw-input" type="password" id="pw-input" placeholder="パスワードを入力"
+      <input class="pw-input" type="email" id="pw-email" placeholder="メールアドレス" autocomplete="username" style="margin-bottom:8px">
+      <input class="pw-input" type="password" id="pw-input" placeholder="パスワードを入力" autocomplete="current-password"
         onkeydown="if(event.key==='Enter')pwLogin()">
-      <div class="pw-error" id="pw-error">パスワードが違います</div>
+      <div class="pw-error" id="pw-error">メールアドレスまたはパスワードが違います</div>
     </div>
     <button class="pw-btn" id="pw-enter-btn" onclick="pwEnter()">スタート</button>
   </div>
@@ -1109,6 +1110,45 @@ const SB_URL = 'https://xsccgzmaoxgaauiwqobt.supabase.co';
 const SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhzY2Nnem1hb3hnYWF1aXdxb2J0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODEzOTkxMTksImV4cCI6MjA5Njk3NTExOX0.ONDZmgp2yvfvK2a4hJYj2QBA51hwrTbb2oWkfmgGP7Q';
 const STORE_ID = 'main';
 
+// ---- 画面表示用の無害化（保存データをHTMLに埋め込む前に必ず通す）----
+const esc = v => String(v ?? '').replace(/[&<>"']/g,
+  ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const safeColor = v => /^#[0-9a-fA-F]{3,8}$/.test(String(v)) ? String(v) : '#cccccc';
+
+// ---- 管理者セッション（メモリのみ保持。storageには保存しない）----
+let adminSession = null; // { access, refresh, exp }
+async function getAdminToken() {
+  if (!adminSession) return null;
+  if (adminSession.exp - Date.now() > 60000) return adminSession.access;
+  const r = await fetch(SB_URL + '/auth/v1/token?grant_type=refresh_token', {
+    method: 'POST',
+    headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refresh_token: adminSession.refresh })
+  });
+  if (!r.ok) { adminSession = null; throw new Error('ログインの有効期限が切れました。再度ログインしてください'); }
+  const j = await r.json();
+  adminSession = { access: j.access_token, refresh: j.refresh_token, exp: Date.now() + j.expires_in * 1000 };
+  return adminSession.access;
+}
+// 書き込み専用：管理者ログイン必須。失敗（権限なし・0件更新）は必ずエラーにする
+async function sbWrite(path, opts={}) {
+  const token = await getAdminToken();
+  if (!token) throw new Error('管理者ログインが必要です');
+  const r = await fetch(SB_URL + path, {
+    ...opts,
+    headers: {
+      'apikey': SB_KEY,
+      'Authorization': 'Bearer ' + token,
+      'Content-Type': 'application/json',
+      'Prefer': 'return=representation'
+    }
+  });
+  if (!r.ok) throw new Error('保存できませんでした (' + r.status + ')');
+  const rows = await r.json().catch(() => []);
+  if (!rows || rows.length === 0) throw new Error('保存できませんでした（権限がありません）');
+  return rows;
+}
+
 async function sbGet(path, opts={}) {
   const headers = {
     'apikey': SB_KEY,
@@ -1201,7 +1241,7 @@ function deleteColor(id) {
 function deleteColorConfirm(id) {
   const c = data.find(x => x.id === id);
   if (!c) return;
-  if (!confirm(`No.${c.n} ${c.desc} を完全に削除しますか？`)) return;
+  if (!confirm(`No.${esc(c.n)} ${esc(c.desc)} を完全に削除しますか？`)) return;
   data = data.filter(x => x.id !== id);
   save();
   renderAll();
@@ -1233,12 +1273,12 @@ async function save() {
     const check = await sbGet('/rest/v1/nail_colors?id=eq.' + STORE_ID);
     const rows = await check.json();
     if (rows && rows.length > 0) {
-      await sbGet('/rest/v1/nail_colors?id=eq.' + STORE_ID, {
+      await sbWrite('/rest/v1/nail_colors?id=eq.' + STORE_ID, {
         method: 'PATCH',
         body: JSON.stringify({ data: data, updated_at: new Date().toISOString() })
       });
     } else {
-      await sbGet('/rest/v1/nail_colors', {
+      await sbWrite('/rest/v1/nail_colors', {
         method: 'POST',
         body: JSON.stringify({ id: STORE_ID, data: data, updated_at: new Date().toISOString() })
       });
@@ -1249,18 +1289,24 @@ async function save() {
     showToast('⚠️ 保存失敗: ' + e.message);
   }
 }
+const PHOTO_MAX_BYTES = 5 * 1024 * 1024;
+const PHOTO_ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 async function uploadPhoto(file) {
+  if (!PHOTO_ALLOWED_TYPES.includes(file.type)) throw new Error('JPEG・PNG・WebPの画像のみアップロードできます');
+  if (file.size > PHOTO_MAX_BYTES) throw new Error('画像サイズは5MB以下にしてください');
+  const token = await getAdminToken();
+  if (!token) throw new Error('管理者ログインが必要です');
   showLoading('写真をアップロード中...');
   try {
     // ファイル名を固定（日本語ファイル名対策）
-    const ext = (file.name.split('.').pop().toLowerCase().match(/^(jpg|jpeg|png|webp)$/) || ['jpg'])[0];
+    const ext = ({'image/jpeg':'jpg','image/png':'png','image/webp':'webp'})[file.type];
     const path = 'chart.' + ext;
     // x-upsertで上書きアップロード
     const r = await fetch(SB_URL + '/storage/v1/object/chart-photos/' + path, {
       method: 'POST',
       headers: {
         'apikey': SB_KEY,
-        'Authorization': 'Bearer ' + SB_KEY,
+        'Authorization': 'Bearer ' + token,
         'Content-Type': file.type,
         'x-upsert': 'true'
       },
@@ -1286,18 +1332,17 @@ async function savePhotoUrl(url) {
   const rows = await check.json();
   if (rows && rows.length > 0) {
     // UPDATE
-    await sbGet('/rest/v1/nail_colors?id=eq.photo_url', {
+    await sbWrite('/rest/v1/nail_colors?id=eq.photo_url', {
       method: 'PATCH',
       body: JSON.stringify({ data: { url }, updated_at: new Date().toISOString() })
     });
   } else {
     // INSERT
-    await sbGet('/rest/v1/nail_colors', {
+    await sbWrite('/rest/v1/nail_colors', {
       method: 'POST',
       body: JSON.stringify({ id: 'photo_url', data: { url }, updated_at: new Date().toISOString() })
     });
   }
-  console.log('Photo URL saved:', url);
 }
 async function loadPhotoUrl() {
   if (location.protocol === 'file:') return null;
@@ -1401,15 +1446,15 @@ function findByNumber(val) {
       : c.status==="new"
       ? `<span style="font-size:10px;padding:2px 8px;border-radius:10px;background:var(--new-light);color:var(--new);font-weight:700">新色</span>`
       : "";
-    return `<div onclick="openSheet('${c.id}')" style="display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--border);cursor:pointer;transition:background 0.1s" onmouseover="this.style.background='var(--bg)'" onmouseout="this.style.background=''">
-      <div style="width:44px;height:58px;flex-shrink:0;border-radius:48% 48% 42% 42%/55% 55% 45% 45%;border:1px solid rgba(0,0,0,0.06);background:${c.c}"></div>
+    return `<div onclick="openSheet('${esc(c.id)}')" style="display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid var(--border);cursor:pointer;transition:background 0.1s" onmouseover="this.style.background='var(--bg)'" onmouseout="this.style.background=''">
+      <div style="width:44px;height:58px;flex-shrink:0;border-radius:48% 48% 42% 42%/55% 55% 45% 45%;border:1px solid rgba(0,0,0,0.06);background:${safeColor(c.c)}"></div>
       <div style="flex:1;min-width:0">
         <div style="display:flex;align-items:center;gap:6px;margin-bottom:3px">
-          <span style="font-size:14px;font-weight:700" class="notranslate">No.${c.n}</span>
-          <span style="font-size:11px;padding:2px 8px;border-radius:10px;background:var(--bg);border:1px solid var(--border);color:var(--text2)">${c.tex}</span>
+          <span style="font-size:14px;font-weight:700" class="notranslate">No.${esc(c.n)}</span>
+          <span style="font-size:11px;padding:2px 8px;border-radius:10px;background:var(--bg);border:1px solid var(--border);color:var(--text2)">${esc(c.tex)}</span>
           ${badge}
         </div>
-        <div style="font-size:12px;color:var(--text2);margin-bottom:4px">${c.desc}</div>
+        <div style="font-size:12px;color:var(--text2);margin-bottom:4px">${esc(c.desc)}</div>
         <div style="font-size:11px;color:var(--text3)">テクスチャー: ${stars} &nbsp;硬化不良: <span style="padding:1px 7px;border-radius:8px;background:${cl.bg};color:${cl.color};font-weight:700">${cl.text}</span>${c.double ? ' &nbsp;<span style="padding:1px 7px;border-radius:8px;background:var(--new-light);color:var(--new);font-weight:700">2度塗り推奨</span>' : ''}</div>
       </div>
       <div style="color:var(--text3);font-size:18px">›</div>
@@ -1452,8 +1497,8 @@ function renderList() {
     let cardCls = "";
     if (c.status==="disc") { badge = `<span class="status-badge disc">廃番</span>`; cardCls = " is-disc"; }
     else if (c.status==="new") { badge = `<span class="status-badge new">新色</span>`; cardCls = " is-new"; }
-    else if (c.discSchedule) { badge = `<span class="status-badge disc-soon">廃番予定 ${c.discSchedule.replace('-','/')}</span>`; cardCls = " is-disc-soon"; }
-    else if (c.newSchedule) { badge = `<span class="status-badge new-soon">新色予定 ${c.newSchedule.replace('-','/')}</span>`; cardCls = " is-new-soon"; }
+    else if (c.discSchedule) { badge = `<span class="status-badge disc-soon">廃番予定 ${esc(c.discSchedule.replace('-','/'))}</span>`; cardCls = " is-disc-soon"; }
+    else if (c.newSchedule) { badge = `<span class="status-badge new-soon">新色予定 ${esc(c.newSchedule.replace('-','/'))}</span>`; cardCls = " is-new-soon"; }
     const isHolo    = isHoloColor(c);
     const isGlitter = isGlitterColor(c);
     const isPearl   = isPearlColor(c);
@@ -1464,27 +1509,27 @@ function renderList() {
     })();
     let chipHtml;
     if (isHolo) {
-      chipHtml = `<div class="nail-chip-wrap"><div class="nail-chip" style="background:${c.c}"></div><span class="kira-star" style="top:4px;left:8px;animation-delay:0s;color:${kiraColor}">✦</span><span class="kira-star" style="top:18px;right:5px;animation-delay:0.5s;color:${kiraColor}">✧</span><span class="kira-star" style="top:32px;left:12px;animation-delay:0.9s;color:${kiraColor}">✦</span><span class="kira-star" style="bottom:10px;right:8px;animation-delay:0.3s;color:${kiraColor}">✧</span></div>`;
+      chipHtml = `<div class="nail-chip-wrap"><div class="nail-chip" style="background:${safeColor(c.c)}"></div><span class="kira-star" style="top:4px;left:8px;animation-delay:0s;color:${kiraColor}">✦</span><span class="kira-star" style="top:18px;right:5px;animation-delay:0.5s;color:${kiraColor}">✧</span><span class="kira-star" style="top:32px;left:12px;animation-delay:0.9s;color:${kiraColor}">✦</span><span class="kira-star" style="bottom:10px;right:8px;animation-delay:0.3s;color:${kiraColor}">✧</span></div>`;
     } else if (isGlitter) {
       const isAlsoSheer = isSheerColor(c);
       const isLSeries = c.id.startsWith('L');
       const chipBg = isLSeries
-        ? `background:linear-gradient(180deg, ${c.c} 0%, ${c.c} 30%, transparent 60%)`
-        : `background:${c.c}`;
+        ? `background:linear-gradient(180deg, ${safeColor(c.c)} 0%, ${safeColor(c.c)} 30%, transparent 60%)`
+        : `background:${safeColor(c.c)}`;
       chipHtml = `<div class="nail-chip-wrap"><div class="nail-chip" style="${chipBg}"></div><div class="lame-texture"></div>${isAlsoSheer ? '<div class="sheer-overlay"></div>' : ''}<span class="glitter-spark" style="top:5px;left:9px;animation-delay:0s;color:${kiraColor}">✦</span><span class="glitter-spark" style="top:22px;right:7px;animation-delay:0.6s;color:${kiraColor}">✦</span><span class="glitter-spark" style="bottom:11px;left:7px;animation-delay:1.1s;color:${kiraColor}">✦</span></div>`;
     } else if (isPearl) {
       const isAlsoPearlSheer = isSheerColor(c);
-      chipHtml = `<div class="nail-chip-wrap"><div class="nail-chip" style="background:${c.c}"></div><div class="pearl-shine"></div>${isAlsoPearlSheer ? '<div class="sheer-overlay"></div>' : ''}</div>`;
+      chipHtml = `<div class="nail-chip-wrap"><div class="nail-chip" style="background:${safeColor(c.c)}"></div><div class="pearl-shine"></div>${isAlsoPearlSheer ? '<div class="sheer-overlay"></div>' : ''}</div>`;
     } else if (c.tex && c.tex.includes('シアー') && !isGlitter) {
-      chipHtml = `<div class="nail-chip-wrap"><div class="nail-chip" style="background:${c.c}"></div><div class="sheer-overlay"></div></div>`;
+      chipHtml = `<div class="nail-chip-wrap"><div class="nail-chip" style="background:${safeColor(c.c)}"></div><div class="sheer-overlay"></div></div>`;
     } else {
-      chipHtml = `<div class="nail-chip" style="background:${c.c}"></div>`;
+      chipHtml = `<div class="nail-chip" style="background:${safeColor(c.c)}"></div>`;
     }
-    return `<div class="color-card${cardCls}" onclick="openSheet('${c.id}')">
+    return `<div class="color-card${cardCls}" onclick="openSheet('${esc(c.id)}')">
       ${chipHtml}
       <div class="card-info">
-        <div class="card-row1"><span class="card-num notranslate">No.${c.n}</span><span class="card-tex">${c.tex}</span></div>
-        <div class="card-desc">${c.desc}</div>
+        <div class="card-row1"><span class="card-num notranslate">No.${esc(c.n)}</span><span class="card-tex">${esc(c.tex)}</span></div>
+        <div class="card-desc">${esc(c.desc)}</div>
         <div class="card-stars">テクスチャー: ${stars} &nbsp;硬化不良: <span style="padding:1px 7px;border-radius:8px;font-weight:700;background:${cureLabel(c.cure).bg};color:${cureLabel(c.cure).color}">${cureLabel(c.cure).text}</span>${(c.id.startsWith('L') || c.id.startsWith('FL')) ? '' : (c.double ? ' &nbsp;<span style="font-size:9px;padding:1px 6px;border-radius:8px;background:var(--new-light);color:var(--new);font-weight:700">2度塗り推奨</span>' : ' &nbsp;<span style="font-size:9px;padding:1px 6px;border-radius:8px;background:var(--bg);color:var(--text3);font-weight:700;border:1px solid var(--border)">2度塗り+¥330</span>')}</div>
       </div>${badge}</div>`;
   }).join("");
@@ -1502,7 +1547,7 @@ function openSheet(id) {
   if (!c) return;
   document.getElementById("sh-hero").style.background = c.c;
   document.getElementById("sh-nail").style.background = darken(c.c, 20);
-  document.getElementById("sh-num").innerHTML = '<span class="notranslate">No.' + c.n + '</span>';
+  document.getElementById("sh-num").innerHTML = '<span class="notranslate">No.' + esc(c.n) + '</span>';
   document.getElementById("sh-tex").textContent = c.tex;
   document.getElementById("sh-desc").textContent = c.desc;
   const badge = document.getElementById("sh-badge");
@@ -1524,17 +1569,17 @@ function openSheet(id) {
   else { statusText="カラーチャート掲示中"; statusColor="var(--new)"; }
   document.getElementById("sh-grid").innerHTML = `
     <div class="detail-cell"><div class="detail-label">テクスチャー</div><div class="detail-val">${stars}<br><span style="font-size:11px;color:var(--text3)">${["やわらかい","中間","硬い","最も硬い"][(c.stars||2)-1]}</span></div></div>
-    <div class="detail-cell"><div class="detail-label">素材</div><div class="detail-val">${c.tex}</div></div>
+    <div class="detail-cell"><div class="detail-label">素材</div><div class="detail-val">${esc(c.tex)}</div></div>
     <div class="detail-cell"><div class="detail-label">硬化不良リスク</div><div class="detail-val"><span style="padding:2px 10px;border-radius:10px;font-size:12px;font-weight:700;background:${cureLabel(c.cure).bg};color:${cureLabel(c.cure).color}">${cureLabel(c.cure).text}</span></div></div>
     <div class="detail-cell"><div class="detail-label">ステータス</div><div class="detail-val" style="color:${statusColor}">${statusText}</div></div>
     ${(c.id.startsWith('L') || c.id.startsWith('FL')) ? '' : `<div class="detail-cell" style="grid-column:1/-1"><div class="detail-label">2度塗り</div><div class="detail-val" style="color:${doubleCoatColor}">${doubleCoat}${c.double ? "（硬化不良防止のため推奨）" : "（1度塗りで十分。ご希望の場合は2度塗り+¥330）"}</div></div>`}
-    ${hint ? `<div class="detail-cell" style="grid-column:1/-1"><div class="detail-label">💡 こんな方に</div><div class="detail-val" style="color:var(--new);font-weight:500">${hint}</div></div>` : ''}`;
+    ${hint ? `<div class="detail-cell" style="grid-column:1/-1"><div class="detail-label">💡 こんな方に</div><div class="detail-val" style="color:var(--new);font-weight:500">${esc(hint)}</div></div>` : ''}`;
   const actions = document.getElementById("sh-actions");
   if (actions) {
     if (c.status==="disc") {
-      actions.innerHTML = `<button class="btn-restore" data-restore="${c.id}">↩️ 戻す</button><button class="btn-delete" data-delete="${c.id}">完全削除</button>`;
+      actions.innerHTML = `<button class="btn-restore" data-restore="${esc(c.id)}">↩️ 戻す</button><button class="btn-delete" data-delete="${esc(c.id)}">完全削除</button>`;
     } else {
-      actions.innerHTML = `<button class="btn-disc" data-disc="${c.id}">廃番にする</button>`;
+      actions.innerHTML = `<button class="btn-disc" data-disc="${esc(c.id)}">廃番にする</button>`;
     }
   }
   document.getElementById("sheet-bg").classList.add("open");
@@ -1553,20 +1598,20 @@ function renderManageLists() {
   const sel = document.getElementById("disc-month-filter");
   const cur = sel.value;
   sel.innerHTML = `<option value="">すべて</option>` +
-    months.map(m=>`<option value="${m}"${m===cur?" selected":""}>${m}</option>`).join("");
+    months.map(m=>`<option value="${esc(m)}"${m===cur?" selected":""}>${esc(m)}</option>`).join("");
 
   // 新色リスト
   const newItems = data.filter(c=>c.status==="new");
   const newEl = document.getElementById("new-list");
   newEl.innerHTML = newItems.length ? newItems.map(c=>`
     <div class="mini-item notranslate">
-      <div class="mini-swatch" style="background:${c.c}"></div>
+      <div class="mini-swatch" style="background:${safeColor(c.c)}"></div>
       <div class="mini-info">
-        <div class="mini-num notranslate">No.${c.n}</div>
-        <div class="mini-desc">${c.desc}</div>
+        <div class="mini-num notranslate">No.${esc(c.n)}</div>
+        <div class="mini-desc">${esc(c.desc)}</div>
       </div>
       <div class="mini-action">
-        <button data-restore="${c.id}" style="padding:5px 12px;border:1px solid #EBEBEB;border-radius:8px;background:#F5F5F5;color:#666;font-size:12px;font-family:inherit;cursor:pointer"></button>
+        <button data-restore="${esc(c.id)}" style="padding:5px 12px;border:1px solid #EBEBEB;border-radius:8px;background:#F5F5F5;color:#666;font-size:12px;font-family:inherit;cursor:pointer"></button>
       </div>
     </div>`).join("") : `<div class="empty-mini">登録された新色はありません</div>`;
 }
@@ -1577,13 +1622,13 @@ function renderDiscByMonth() {
   const discEl = document.getElementById("disc-list");
   discEl.innerHTML = discItems.length ? discItems.map(c=>`
     <div class="mini-item">
-      <div class="mini-swatch" style="background:${c.c}"></div>
+      <div class="mini-swatch" style="background:${safeColor(c.c)}"></div>
       <div class="mini-info">
-        <div class="mini-num">No.${c.n} ${c.discMonth ? `<span style="font-size:10px;color:var(--text3);font-weight:400">${c.discMonth}</span>` : ""}</div>
-        <div class="mini-desc">${c.desc}</div>
+        <div class="mini-num">No.${esc(c.n)} ${c.discMonth ? `<span style="font-size:10px;color:var(--text3);font-weight:400">${esc(c.discMonth)}</span>` : ""}</div>
+        <div class="mini-desc">${esc(c.desc)}</div>
       </div>
       <div class="mini-action">
-        <button data-restore="${c.id}" >↩️ 戻す</button>
+        <button data-restore="${esc(c.id)}" >↩️ 戻す</button>
       </div>
     </div>`).join("") : `<div class="empty-mini">該当する廃番カラーはありません</div>`;
 }
@@ -1597,16 +1642,16 @@ function renderSchedList() {
     const isThisMonth = c.discSchedule && c.discSchedule.replace('-','/') === thisMonth;
     const label = isThisMonth
       ? `<span style="font-size:10px;font-weight:700;color:var(--disc);background:var(--disc-light);padding:2px 7px;border-radius:8px">今月廃番</span>`
-      : `<span style="font-size:10px;color:var(--text3)">${c.discSchedule.replace('-','/')}</span>`;
+      : `<span style="font-size:10px;color:var(--text3)">${esc(c.discSchedule.replace('-','/'))}</span>`;
     return `<div class="mini-item">
-      <div class="mini-swatch" style="background:${c.c}"></div>
+      <div class="mini-swatch" style="background:${safeColor(c.c)}"></div>
       <div class="mini-info">
-        <div class="mini-num" style="display:flex;align-items:center;gap:6px">No.${c.n} ${label}</div>
-        <div class="mini-desc">${c.desc}</div>
+        <div class="mini-num" style="display:flex;align-items:center;gap:6px">No.${esc(c.n)} ${label}</div>
+        <div class="mini-desc">${esc(c.desc)}</div>
       </div>
       <div class="mini-action" style="display:flex;flex-direction:column;gap:4px">
-        <button data-exec="${c.id}" style="background:var(--disc-light);color:var(--disc);border-color:#F5C8C8">廃番実行</button>
-        <button data-cancel="${c.id}">取消</button>
+        <button data-exec="${esc(c.id)}" style="background:var(--disc-light);color:var(--disc);border-color:#F5C8C8">廃番実行</button>
+        <button data-cancel="${esc(c.id)}">取消</button>
       </div>
     </div>`;
   }).join("") : `<div class="empty-mini">廃番予定はありません</div>`;
@@ -1620,7 +1665,7 @@ function execSchedule(id) {
   c.discMonth = `${now.getFullYear()}/${String(now.getMonth()+1).padStart(2,'0')}`;
   c.discSchedule = null;
   save(); renderAll();
-  showToast(`No.${c.n} を廃番にしました`);
+  showToast(`No.${esc(c.n)} を廃番にしました`);
 }
 // 廃番予定を取り消す
 function cancelSchedule(id) {
@@ -1628,7 +1673,7 @@ function cancelSchedule(id) {
   if (!c) return;
   c.discSchedule = null;
   save(); renderAll();
-  showToast(`No.${c.n} の廃番予定を取り消しました`);
+  showToast(`No.${esc(c.n)} の廃番予定を取り消しました`);
 }
 
 // カレンダーアイコンクリックで日付選択を開く(対応ブラウザはshowPicker、非対応はフォーカスでフォールバック)
@@ -1676,16 +1721,16 @@ function renderNewSchedList() {
     const isThisMonth = c.newSchedule && c.newSchedule.replace('-','/') === thisMonth;
     const label = isThisMonth
       ? `<span style="font-size:10px;font-weight:700;color:var(--new);background:var(--new-light);padding:2px 7px;border-radius:8px">今月新色</span>`
-      : `<span style="font-size:10px;color:var(--text3)">${c.newSchedule.replace('-','/')}</span>`;
+      : `<span style="font-size:10px;color:var(--text3)">${esc(c.newSchedule.replace('-','/'))}</span>`;
     return `<div class="mini-item">
-      <div class="mini-swatch" style="background:${c.c}"></div>
+      <div class="mini-swatch" style="background:${safeColor(c.c)}"></div>
       <div class="mini-info">
-        <div class="mini-num" style="display:flex;align-items:center;gap:6px">No.${c.n} ${label}</div>
-        <div class="mini-desc">${c.desc}</div>
+        <div class="mini-num" style="display:flex;align-items:center;gap:6px">No.${esc(c.n)} ${label}</div>
+        <div class="mini-desc">${esc(c.desc)}</div>
       </div>
       <div class="mini-action" style="display:flex;flex-direction:column;gap:4px">
-        <button data-exec2="${c.id}" style="background:var(--new-light);color:var(--new);border-color:#a8dfc0">新色実行</button>
-        <button data-cancel2="${c.id}">取消</button>
+        <button data-exec2="${esc(c.id)}" style="background:var(--new-light);color:var(--new);border-color:#a8dfc0">新色実行</button>
+        <button data-cancel2="${esc(c.id)}">取消</button>
       </div>
     </div>`;
   }).join("") : `<div class="empty-mini">新色予定はありません</div>`;
@@ -1697,7 +1742,7 @@ function execNewSchedule(id) {
   c.status = "new";
   c.newSchedule = null;
   save(); renderAll();
-  showToast(`No.${c.n} を新色にしました`);
+  showToast(`No.${esc(c.n)} を新色にしました`);
 }
 // 新色予定を取り消す
 function cancelNewSchedule(id) {
@@ -1705,7 +1750,7 @@ function cancelNewSchedule(id) {
   if (!c) return;
   c.newSchedule = null;
   save(); renderAll();
-  showToast(`No.${c.n} の新色予定を取り消しました`);
+  showToast(`No.${esc(c.n)} の新色予定を取り消しました`);
 }
 function editSearch() {
   const num = document.getElementById("edit-search").value.trim();
@@ -1715,7 +1760,7 @@ function editSearch() {
   if (!c) { result.style.display = "none"; editId = null; return; }
   editId = c.id;
   document.getElementById("edit-swatch").style.background = c.c;
-  document.getElementById("edit-label").textContent = `No.${c.n}　${c.desc}`;
+  document.getElementById("edit-label").textContent = `No.${esc(c.n)}　${esc(c.desc)}`;
   document.getElementById("edit-desc").value = c.desc;
   document.getElementById("edit-tex").value = c.tex;
   document.getElementById("edit-color").value = c.c;
@@ -1742,9 +1787,9 @@ function saveEdit() {
   if (hintVal) c.hint = hintVal; else delete c.hint;
   // スウォッチ更新
   document.getElementById("edit-swatch").style.background = c.c;
-  document.getElementById("edit-label").textContent = `No.${c.n}　${c.desc}`;
+  document.getElementById("edit-label").textContent = `No.${esc(c.n)}　${esc(c.desc)}`;
   save(); renderAll();
-  alert(`No.${c.n} を更新しました`);
+  alert(`No.${esc(c.n)} を更新しました`);
 }
 function markDisc() {
   const num = document.getElementById("disc-num").value.trim();
@@ -1770,7 +1815,7 @@ function markDisc() {
     c.discSchedule = null;
     save(); renderAll();
     document.getElementById("disc-num").value = "";
-    alert(`No.${num} を廃番にしました（${c.discMonth}）`);
+    alert(`No.${num} を廃番にしました（${esc(c.discMonth)}）`);
   }
 }
 
@@ -1794,7 +1839,6 @@ function addNew() {
 async function loadPhoto(event) {
   const file = event.target.files[0];
   if (!file) { console.log('No file selected'); return; }
-  console.log('Uploading:', file.name, file.type, file.size);
   try {
     const url = await uploadPhoto(file);
     console.log('Upload success:', url);
@@ -2139,12 +2183,12 @@ function onFindTap(e) {
     document.getElementById("find-result-list").innerHTML=scored.map((c,i)=>{
       const label=matchLabel(c.diff);
       const barW=Math.round((1-c.diff/maxDiff)*100);
-      return `<div class="result-card" onclick="openSheet('${c.id}')">
+      return `<div class="result-card" onclick="openSheet('${esc(c.id)}')">
         <div class="result-rank">${i+1}</div>
-        <div class="result-nail" style="background:${c.c}"></div>
+        <div class="result-nail" style="background:${safeColor(c.c)}"></div>
         <div class="result-info">
-          <div class="result-num notranslate">No.${c.n} <span style="font-size:11px;font-weight:400;color:var(--text3)">${c.tex}</span></div>
-          <div class="result-desc">${c.desc}</div>
+          <div class="result-num notranslate">No.${esc(c.n)} <span style="font-size:11px;font-weight:400;color:var(--text3)">${esc(c.tex)}</span></div>
+          <div class="result-desc">${esc(c.desc)}</div>
           <div class="result-diff"><span style="font-size:10px;color:var(--text3)">${label}</span>
           <div class="diff-bar-wrap"><div class="diff-bar" style="width:${barW}%"></div></div></div>
         </div></div>`;
@@ -2294,8 +2338,6 @@ function startAutoRefresh() {
 }
 
 // ===== パスワード認証 =====
-const ADMIN_PW = "nicecolor7531!";
-const SESSION_KEY = "nn_admin_session";
 let isAdminMode = false;
 
 // ---- 隠し管理入口 ----
@@ -2337,14 +2379,29 @@ function pwEnter() {
   }
 }
 
-function pwLogin() {
+async function pwLogin() {
+  const email = document.getElementById("pw-email").value.trim();
   const pw = document.getElementById("pw-input").value;
-  if (pw === ADMIN_PW) {
-    sessionStorage.setItem(SESSION_KEY, "1");
-    document.getElementById("pw-error").style.display = "none";
+  const errEl = document.getElementById("pw-error");
+  let ok = false;
+  try {
+    const r = await fetch(SB_URL + '/auth/v1/token?grant_type=password', {
+      method: 'POST',
+      headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: pw })
+    });
+    if (r.ok) {
+      const j = await r.json();
+      adminSession = { access: j.access_token, refresh: j.refresh_token, exp: Date.now() + j.expires_in * 1000 };
+      ok = true;
+    }
+  } catch (e) { /* 通信失敗は下でログイン失敗として扱う */ }
+  if (ok) {
+    errEl.style.display = "none";
+    document.getElementById("pw-input").value = "";
     enterAdminMode();
   } else {
-    document.getElementById("pw-error").style.display = "block";
+    errEl.style.display = "block";
     document.getElementById("pw-input").value = "";
     document.getElementById("pw-input").focus();
   }
@@ -2387,12 +2444,6 @@ adminStyle.textContent = `
 `;
 document.head.appendChild(adminStyle);
 
-// セッション確認（ページリロード時も維持）
-if (sessionStorage.getItem(SESSION_KEY) === "1") {
-  window.addEventListener('load', () => {
-    // セッションあれば管理モードで自動ログイン
-  });
-}
 
 
 // save後に自動でrenderAll
